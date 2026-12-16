@@ -4,6 +4,7 @@ from datetime import date, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from .database import sync_pg_sequence
 from .models import Booking, Guest, Hotel, Room, SystemMeta, utc_now_iso
 
 
@@ -107,7 +108,6 @@ def seed_if_needed(db: Session) -> bool:
         return (today + timedelta(days=days)).isoformat()
 
     bookings = [
-        # Currently occupied rooms (today falls inside [check_in, check_out))
         Booking(
             booking_id=1,
             hotel_id=1,
@@ -150,7 +150,6 @@ def seed_if_needed(db: Session) -> bool:
             created_at=now_iso,
             updated_at=now_iso,
         ),
-        # Upcoming confirmed bookings
         Booking(
             booking_id=4,
             hotel_id=1,
@@ -179,7 +178,6 @@ def seed_if_needed(db: Session) -> bool:
             created_at=now_iso,
             updated_at=now_iso,
         ),
-        # Cancelled booking (does not block availability)
         Booking(
             booking_id=6,
             hotel_id=1,
@@ -197,5 +195,12 @@ def seed_if_needed(db: Session) -> bool:
     ]
     db.add_all(bookings)
     db.merge(SystemMeta(key="seeded", value="1"))
+    db.flush()
+
+    sync_pg_sequence(db, "hotels", "hotel_id")
+    sync_pg_sequence(db, "rooms", "room_id")
+    sync_pg_sequence(db, "guests", "guest_id")
+    sync_pg_sequence(db, "bookings", "booking_id")
+
     db.commit()
     return True

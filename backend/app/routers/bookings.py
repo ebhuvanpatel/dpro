@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+from contextlib import contextmanager
 from datetime import date
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -11,11 +12,35 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import database as db_module
-from ..database import get_db
+from ..database import get_db, sync_pg_sequence
 from ..models import Booking, Guest, Hotel, Room, utc_now_iso
 from ..schemas import BookingCancelRequest, BookingCreate, BookingOut
 
 router = APIRouter(prefix="/api/bookings", tags=["bookings"])
+
+
+@contextmanager
+def _write_tx():
+    """Open a write-serialized transaction for both SQLite (BEGIN IMMEDIATE) and PostgreSQL."""
+    if db_module.is_sqlite():
+        with db_module.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            tx_session = Session(bind=conn, autoflush=False, autocommit=False, expire_on_commit=False)
+            try:
+                yield tx_session
+                conn.exec_driver_sql("COMMIT")
+            except Exception:
+                conn.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                tx_session.close()
+    else:
+        with db_module.engine.begin() as conn:
+            tx_session = Session(bind=conn, autoflush=False, autocommit=False, expire_on_commit=False)
+            try:
+                yield tx_session
+            finally:
+                tx_session.close()
 
 
 def _booking_to_out(
@@ -204,19 +229,13 @@ def get_booking(booking_id: int, db: Session = Depends(get_db)):
 
 @router.post("", response_model=BookingOut, status_code=status.HTTP_201_CREATED)
 def create_booking(payload: BookingCreate):
-    """Create a booking inside an explicit SQLite BEGIN IMMEDIATE write transaction.
-
-    Serializes concurrent booking requests safely at the database transaction level and
-    enforces check-in-inclusive / check-out-exclusive overlap detection.
-    """
+    """Create a booking inside a serialized transaction (BEGIN IMMEDIATE on SQLite, FOR UPDATE on PostgreSQL)."""
     ci = date.fromisoformat(payload.check_in_date)
     co = date.fromisoformat(payload.check_out_date)
     nights = (co - ci).days
 
-    with db_module.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-        conn.exec_driver_sql("BEGIN IMMEDIATE")
-        tx_session = Session(bind=conn, autoflush=False, autocommit=False, expire_on_commit=False)
-        try:
+    try:
+        with _write_tx() as tx_session:
             if payload.booking_id is not None and tx_session.get(Booking, payload.booking_id) is not None:
                 raise HTTPException(
                     status_code=409,
@@ -230,7 +249,10 @@ def create_booking(payload: BookingCreate):
                     detail=f"Invalid hotel reference: hotel_id={payload.hotel_id} does not exist",
                 )
 
-            room = tx_session.get(Room, payload.room_id)
+            room_stmt = select(Room).where(Room.room_id == payload.room_id)
+            if not db_module.is_sqlite():
+                room_stmt = room_stmt.with_for_update()
+            room = tx_session.scalar(room_stmt)
             if not room:
                 raise HTTPException(
                     status_code=404,
@@ -256,7 +278,6 @@ def create_booking(payload: BookingCreate):
                     detail=f"Missing guest: guest_id={payload.guest_id} does not exist",
                 )
 
-            # Check-in-inclusive, check-out-exclusive overlap check against active bookings
             overlapping = tx_session.scalar(
                 select(Booking).where(
                     Booking.room_id == room.room_id,
@@ -295,55 +316,38 @@ def create_booking(payload: BookingCreate):
 
             tx_session.add(booking)
             tx_session.flush()
-            conn.exec_driver_sql("COMMIT")
+            if payload.booking_id is not None:
+                sync_pg_sequence(tx_session, "bookings", "booking_id")
             return _booking_to_out(booking, hotel, room, guest)
-        except HTTPException:
-            conn.exec_driver_sql("ROLLBACK")
-            raise
-        except IntegrityError as exc:
-            conn.exec_driver_sql("ROLLBACK")
-            raise HTTPException(status_code=409, detail=f"Database constraint error: {exc.orig}") from exc
-        except Exception:
-            conn.exec_driver_sql("ROLLBACK")
-            raise
-        finally:
-            tx_session.close()
+    except IntegrityError as exc:
+        raise HTTPException(status_code=409, detail=f"Database constraint error: {exc.orig}") from exc
 
 
 @router.post("/{booking_id}/cancel", response_model=BookingOut)
 def cancel_booking(booking_id: int, payload: Optional[BookingCancelRequest] = None):
-    with db_module.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-        conn.exec_driver_sql("BEGIN IMMEDIATE")
-        tx_session = Session(bind=conn, autoflush=False, autocommit=False, expire_on_commit=False)
-        try:
-            booking = tx_session.get(Booking, booking_id)
-            if not booking:
-                raise HTTPException(status_code=404, detail=f"Booking #{booking_id} not found")
+    with _write_tx() as tx_session:
+        stmt = select(Booking).where(Booking.booking_id == booking_id)
+        if not db_module.is_sqlite():
+            stmt = stmt.with_for_update()
+        booking = tx_session.scalar(stmt)
+        if not booking:
+            raise HTTPException(status_code=404, detail=f"Booking #{booking_id} not found")
 
-            if booking.status == "Cancelled":
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Booking #{booking_id} is already cancelled",
-                )
+        if booking.status == "Cancelled":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Booking #{booking_id} is already cancelled",
+            )
 
-            booking.status = "Cancelled"
-            booking.updated_at = utc_now_iso()
-            reason = (payload.reason.strip() if payload and payload.reason else "")
-            if reason:
-                booking.notes = f"{booking.notes} | Cancelled: {reason}".strip(" |")
+        booking.status = "Cancelled"
+        booking.updated_at = utc_now_iso()
+        reason = payload.reason.strip() if payload and payload.reason else ""
+        if reason:
+            booking.notes = f"{booking.notes} | Cancelled: {reason}".strip(" |")
 
-            hotel = tx_session.get(Hotel, booking.hotel_id)
-            room = tx_session.get(Room, booking.room_id)
-            guest = tx_session.get(Guest, booking.guest_id)
+        hotel = tx_session.get(Hotel, booking.hotel_id)
+        room = tx_session.get(Room, booking.room_id)
+        guest = tx_session.get(Guest, booking.guest_id)
 
-            tx_session.flush()
-            conn.exec_driver_sql("COMMIT")
-            return _booking_to_out(booking, hotel, room, guest)
-        except HTTPException:
-            conn.exec_driver_sql("ROLLBACK")
-            raise
-        except Exception:
-            conn.exec_driver_sql("ROLLBACK")
-            raise
-        finally:
-            tx_session.close()
+        tx_session.flush()
+        return _booking_to_out(booking, hotel, room, guest)

@@ -49,7 +49,13 @@ export default function Layout({ activePage, onNavigate, dbStatus, pageTitle, on
         </nav>
         <div className="sidebar-footer">
           <div className={`db-pill ${dbStatus.ok ? "ok" : "err"}`}>
-            <span>{dbStatus.ok ? "● SQLite Connected" : "● Backend Offline"}</span>
+            <span>
+              {dbStatus.ok
+                ? dbStatus.dialect === "postgresql"
+                  ? "● PostgreSQL Connected"
+                  : "● SQLite Connected"
+                : "● Backend Offline"}
+            </span>
           </div>
           {dbStatus.database && (
             <div style={{ marginTop: 8, wordBreak: "break-all", fontSize: 11 }}>{dbStatus.database}</div>

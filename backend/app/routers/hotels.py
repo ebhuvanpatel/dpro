@@ -7,7 +7,7 @@ from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..database import get_db
+from ..database import get_db, sync_pg_sequence
 from ..models import Booking, Guest, Hotel, Room, utc_now_iso
 from ..schemas import HotelCreate, HotelOut, HotelUpdate
 
@@ -185,6 +185,9 @@ def create_hotel(payload: HotelCreate, db: Session = Depends(get_db)):
 
     db.add(hotel)
     try:
+        db.flush()
+        if payload.hotel_id is not None:
+            sync_pg_sequence(db, "hotels", "hotel_id")
         db.commit()
     except IntegrityError as exc:
         db.rollback()

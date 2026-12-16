@@ -22,7 +22,7 @@ const PAGE_TITLES = {
 
 export default function App({ initialPage = "dashboard" }) {
   const [activePage, setActivePage] = useState(initialPage);
-  const [dbStatus, setDbStatus] = useState({ ok: false, database: "" });
+  const [dbStatus, setDbStatus] = useState({ ok: false, database: "", dialect: "sqlite" });
   const [toasts, setToasts] = useState([]);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
@@ -43,9 +43,13 @@ export default function App({ initialPage = "dashboard" }) {
   const checkHealth = useCallback(async () => {
     try {
       const h = await api.health();
-      setDbStatus({ ok: h.status === "ok", database: h.database || "" });
+      setDbStatus({
+        ok: h.status === "ok",
+        database: h.database || "",
+        dialect: h.dialect || "sqlite",
+      });
     } catch {
-      setDbStatus({ ok: false, database: "" });
+      setDbStatus({ ok: false, database: "", dialect: "" });
     }
   }, []);
 

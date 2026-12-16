@@ -97,3 +97,46 @@ def test_explorer_schema_records_backup_and_restore(client):
 
     hotels_after = client.get("/api/hotels").json()
     assert not any(h["name"] == "Temp Hotel Before Restore" for h in hotels_after)
+
+
+def test_database_url_normalization_and_json_restore(client, monkeypatch):
+    import json
+    from app import database as db_module
+
+    monkeypatch.setenv("DATABASE_URL", "postgres://u:p@host:5432/db")
+    assert db_module.get_database_url() == "postgresql+psycopg://u:p@host:5432/db"
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@host:5432/db")
+    assert db_module.get_database_url() == "postgresql+psycopg://u:p@host:5432/db"
+
+    # Reject invalid JSON backup format
+    bad_json = client.post("/api/explorer/restore", content=b'{"format":"wrong"}')
+    assert bad_json.status_code == 400
+
+    # Valid JSON restore roundtrip
+    hotels = client.get("/api/hotels").json()
+    snap = {
+        "format": "dpro-hms-backup-v1",
+        "tables": {
+            "hotels": [
+                {
+                    "hotel_id": h["hotel_id"],
+                    "name": h["name"],
+                    "city": h["city"],
+                    "address": h["address"],
+                    "rating": h["rating"],
+                    "phone": h["phone"],
+                    "email": h["email"],
+                    "created_at": h["created_at"],
+                }
+                for h in hotels
+            ],
+            "rooms": [],
+            "guests": [],
+            "bookings": [],
+        },
+    }
+    res = client.post("/api/explorer/restore", content=json.dumps(snap).encode("utf-8"))
+    assert res.status_code == 200
+    assert res.json()["restored"] is True
+    assert len(client.get("/api/rooms").json()) == 0

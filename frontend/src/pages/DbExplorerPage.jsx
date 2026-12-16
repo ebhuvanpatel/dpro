@@ -68,7 +68,10 @@ export default function DbExplorerPage({ notify, onDataChanged, onRegisterRefres
   function handleDownloadBackup() {
     const link = document.createElement("a");
     link.href = api.backupDbUrl();
-    link.download = "hotel_management_backup.db";
+    link.download =
+      schema?.dialect === "postgresql"
+        ? "hotel_management_backup.json"
+        : "hotel_management_backup.db";
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -108,15 +111,19 @@ export default function DbExplorerPage({ notify, onDataChanged, onRegisterRefres
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button type="button" className="btn" onClick={handleDownloadBackup}>
               <Download size={15} />
-              <span>Backup / Export (.db)</span>
+              <span>
+                {schema?.dialect === "postgresql"
+                  ? "Backup / Export (.json)"
+                  : "Backup / Export (.db)"}
+              </span>
             </button>
             <input
               ref={fileInputRef}
               type="file"
-              accept=".db,.sqlite,.sqlite3"
+              accept=".db,.sqlite,.sqlite3,.json"
               style={{ display: "none" }}
               onChange={handleRestoreFile}
-              aria-label="Restore SQLite backup file"
+              aria-label="Restore database backup file"
             />
             <button
               type="button"
@@ -125,7 +132,13 @@ export default function DbExplorerPage({ notify, onDataChanged, onRegisterRefres
               disabled={restoring}
             >
               <Upload size={15} />
-              <span>{restoring ? "Validating & Restoring..." : "Restore (.db)"}</span>
+              <span>
+                {restoring
+                  ? "Validating & Restoring..."
+                  : schema?.dialect === "postgresql"
+                  ? "Restore (.json)"
+                  : "Restore (.db / .json)"}
+              </span>
             </button>
           </div>
         </div>

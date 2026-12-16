@@ -1,18 +1,20 @@
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import tempfile
 from pathlib import Path
 from typing import Any, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from .. import database as db_module
-from ..database import get_db
+from ..database import get_db, sync_pg_sequence
+from ..models import Booking, Guest, Hotel, Room, SystemMeta
 
 router = APIRouter(prefix="/api/explorer", tags=["explorer"])
 
@@ -35,82 +37,79 @@ REQUIRED_APP_TABLES = {
 
 
 def _get_live_table_names(db: Session) -> list[str]:
-    rows = db.execute(
-        text(
-            "SELECT name FROM sqlite_master "
-            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
-            "ORDER BY name ASC"
-        )
-    ).fetchall()
-    return [r[0] for r in rows]
+    inspector = inspect(db.get_bind())
+    return sorted(t for t in inspector.get_table_names() if not t.startswith("sqlite_"))
 
 
 @router.get("/schema")
 def get_database_schema(db: Session = Depends(get_db)):
+    bind = db.get_bind()
+    inspector = inspect(bind)
     table_names = _get_live_table_names(db)
     tables: list[dict[str, Any]] = []
     relationships: list[dict[str, Any]] = []
 
     for tbl in table_names:
-        cols_raw = db.execute(text(f'PRAGMA table_info("{tbl}")')).fetchall()
-        fks_raw = db.execute(text(f'PRAGMA foreign_key_list("{tbl}")')).fetchall()
+        cols_raw = inspector.get_columns(tbl)
+        pk_info = inspector.get_pk_constraint(tbl)
+        pk_cols = set(pk_info.get("constrained_columns") or [])
+        fks_raw = inspector.get_foreign_keys(tbl)
         row_count = db.execute(text(f'SELECT COUNT(*) FROM "{tbl}"')).scalar() or 0
 
-        fk_by_col = {
-            fk[3]: {
-                "target_table": fk[2],
-                "target_column": fk[4],
-                "on_delete": fk[6],
-                "on_update": fk[5],
-            }
-            for fk in fks_raw
-        }
+        fk_by_col: dict[str, dict[str, Any]] = {}
+        foreign_keys: list[dict[str, Any]] = []
+        for idx, fk in enumerate(fks_raw):
+            const_cols = fk.get("constrained_columns") or []
+            ref_cols = fk.get("referred_columns") or []
+            ref_tbl = fk.get("referred_table") or ""
+            on_delete = (fk.get("options") or {}).get("ondelete") or "RESTRICT"
+            for c_idx, col_name in enumerate(const_cols):
+                ref_col = ref_cols[c_idx] if c_idx < len(ref_cols) else ""
+                fk_by_col[col_name] = {
+                    "target_table": ref_tbl,
+                    "target_column": ref_col,
+                    "on_delete": on_delete,
+                    "on_update": (fk.get("options") or {}).get("onupdate") or "NO ACTION",
+                }
+                rel = {
+                    "id": idx,
+                    "from_table": tbl,
+                    "from_column": col_name,
+                    "to_table": ref_tbl,
+                    "to_column": ref_col,
+                    "on_delete": on_delete,
+                }
+                foreign_keys.append(rel)
+                relationships.append(rel)
 
         columns = []
-        primary_keys = []
-        for col in cols_raw:
-            col_name = col[1]
-            is_pk = bool(col[5])
-            if is_pk:
-                primary_keys.append(col_name)
-            fk_info = fk_by_col.get(col_name)
+        for cid, col in enumerate(cols_raw):
+            col_name = col["name"]
             columns.append(
                 {
-                    "cid": col[0],
+                    "cid": cid,
                     "name": col_name,
-                    "type": col[2],
-                    "notnull": bool(col[3]),
-                    "default_value": col[4],
-                    "is_primary_key": is_pk,
-                    "foreign_key": fk_info,
+                    "type": str(col["type"]),
+                    "notnull": not bool(col.get("nullable", True)),
+                    "default_value": col.get("default"),
+                    "is_primary_key": col_name in pk_cols,
+                    "foreign_key": fk_by_col.get(col_name),
                 }
             )
-
-        foreign_keys = [
-            {
-                "id": fk[0],
-                "from_table": tbl,
-                "from_column": fk[3],
-                "to_table": fk[2],
-                "to_column": fk[4],
-                "on_delete": fk[6],
-            }
-            for fk in fks_raw
-        ]
-        relationships.extend(foreign_keys)
 
         tables.append(
             {
                 "name": tbl,
                 "row_count": int(row_count),
-                "primary_keys": primary_keys,
+                "primary_keys": list(pk_cols),
                 "columns": columns,
                 "foreign_keys": foreign_keys,
             }
         )
 
     return {
-        "database_path": str(db_module.get_db_path()),
+        "dialect": bind.dialect.name,
+        "database_path": str(db_module.get_db_path()) if bind.dialect.name == "sqlite" else "PostgreSQL (managed)",
         "tables": tables,
         "relationships": relationships,
     }
@@ -130,8 +129,8 @@ def get_table_records(
     if table_name not in valid_tables:
         raise HTTPException(status_code=404, detail=f"Table '{table_name}' does not exist")
 
-    cols_raw = db.execute(text(f'PRAGMA table_info("{table_name}")')).fetchall()
-    col_names = [c[1] for c in cols_raw]
+    inspector = inspect(db.get_bind())
+    col_names = [c["name"] for c in inspector.get_columns(table_name)]
     if not col_names:
         return {
             "table_name": table_name,
@@ -150,7 +149,8 @@ def get_table_records(
     where_clause = ""
     if search and search.strip():
         params["term"] = f"%{search.strip()}%"
-        likes = " OR ".join([f'CAST("{c}" AS TEXT) LIKE :term' for c in col_names])
+        like_op = "LIKE" if db.get_bind().dialect.name == "sqlite" else "ILIKE"
+        likes = " OR ".join([f'CAST("{c}" AS TEXT) {like_op} :term' for c in col_names])
         where_clause = f"WHERE ({likes})"
 
     total_rows = (
@@ -186,8 +186,24 @@ def get_table_records(
     }
 
 
+def _export_json_snapshot(db: Session) -> dict[str, Any]:
+    tables = ["hotels", "rooms", "guests", "bookings"]
+    payload: dict[str, Any] = {"format": "dpro-hms-backup-v1", "tables": {}}
+    for tbl in tables:
+        res = db.execute(text(f'SELECT * FROM "{tbl}" ORDER BY 1 ASC'))
+        payload["tables"][tbl] = [dict(r._mapping) for r in res.fetchall()]
+    return payload
+
+
 @router.get("/backup")
-def backup_database():
+def backup_database(db: Session = Depends(get_db)):
+    if not db_module.is_sqlite():
+        snapshot = _export_json_snapshot(db)
+        return JSONResponse(
+            content=snapshot,
+            headers={"Content-Disposition": 'attachment; filename="hotel_management_backup.json"'},
+        )
+
     db_path = db_module.get_db_path()
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="Database file does not exist")
@@ -212,16 +228,75 @@ def backup_database():
     )
 
 
+def _restore_from_json(db: Session, raw_bytes: bytes) -> dict[str, Any]:
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON backup file") from exc
+
+    if not isinstance(data, dict) or data.get("format") != "dpro-hms-backup-v1":
+        raise HTTPException(status_code=400, detail="Unsupported backup format")
+
+    tables_data = data.get("tables")
+    if not isinstance(tables_data, dict):
+        raise HTTPException(status_code=400, detail="Missing tables payload in backup")
+
+    for req_tbl in REQUIRED_APP_TABLES:
+        if req_tbl not in tables_data or not isinstance(tables_data[req_tbl], list):
+            raise HTTPException(status_code=400, detail=f"Backup is missing table '{req_tbl}'")
+
+    try:
+        db.query(Booking).delete()
+        db.query(Room).delete()
+        db.query(Guest).delete()
+        db.query(Hotel).delete()
+        db.flush()
+
+        for row in tables_data["hotels"]:
+            db.add(Hotel(**row))
+        db.flush()
+        for row in tables_data["rooms"]:
+            db.add(Room(**row))
+        db.flush()
+        for row in tables_data["guests"]:
+            db.add(Guest(**row))
+        db.flush()
+        for row in tables_data["bookings"]:
+            db.add(Booking(**row))
+        db.merge(SystemMeta(key="seeded", value="1"))
+        db.flush()
+
+        sync_pg_sequence(db, "hotels", "hotel_id")
+        sync_pg_sequence(db, "rooms", "room_id")
+        sync_pg_sequence(db, "guests", "guest_id")
+        sync_pg_sequence(db, "bookings", "booking_id")
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Failed to restore backup data: {exc}") from exc
+
+    return {"restored": True, "message": "Database JSON backup validated and restored."}
+
+
 @router.post("/restore")
-async def restore_database(request: Request):
+async def restore_database(request: Request, db: Session = Depends(get_db)):
     raw_bytes = await request.body()
-    if not raw_bytes or len(raw_bytes) < 100:
+    if not raw_bytes or len(raw_bytes) < 20:
         raise HTTPException(status_code=400, detail="Uploaded backup file is empty or too small")
+
+    if raw_bytes.lstrip().startswith(b"{"):
+        return _restore_from_json(db, raw_bytes)
+
+    if not db_module.is_sqlite():
+        raise HTTPException(
+            status_code=400,
+            detail="Production PostgreSQL deployments accept JSON backups (.json) exported from this explorer.",
+        )
 
     if not raw_bytes.startswith(b"SQLite format 3\x00"):
         raise HTTPException(
             status_code=400,
-            detail="Invalid file format: uploaded file is not a valid SQLite 3 database",
+            detail="Invalid file format: uploaded file must be a valid SQLite 3 (.db) or JSON backup",
         )
 
     tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
@@ -230,7 +305,6 @@ async def restore_database(request: Request):
         tmp.write(raw_bytes)
         tmp.close()
 
-        # Validate SQLite integrity, schema, and foreign keys
         check_conn = sqlite3.connect(str(tmp_path))
         try:
             integrity = check_conn.execute("PRAGMA integrity_check;").fetchone()
@@ -271,7 +345,6 @@ async def restore_database(request: Request):
         finally:
             check_conn.close()
 
-        # Restore safely via SQLite online backup API into the active DB path
         target_path = db_module.get_db_path()
         db_module.engine.dispose()
 
